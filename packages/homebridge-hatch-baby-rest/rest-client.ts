@@ -17,6 +17,9 @@ export function apiPath(path: string) {
   return apiBaseUrl + path
 }
 
+const FETCH_TIMEOUT_MS = 15000
+const MAX_NETWORK_RETRIES = 5
+
 export async function requestWithRetry<T>(
   options: RequestInit & { url: string; json?: object },
   retryCount: number = 1,
@@ -25,6 +28,7 @@ export async function requestWithRetry<T>(
     const optionsWithDefaults: RequestInit = {
       ...defaultRequestOptions,
       ...options,
+      signal: options.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS),
       headers: {
         ...defaultHeaders,
         ...options.headers,
@@ -50,13 +54,13 @@ export async function requestWithRetry<T>(
 
     return responseJson as T
   } catch (e: any) {
-    if (!e.response) {
+    if (!e.response && !(e instanceof SyntaxError) && retryCount <= MAX_NETWORK_RETRIES) {
       // Exponential backoff doubled each retry
       // Cap at 60 seconds to avoid extremely long waits
       const backoffTime = Math.min(1000 * Math.pow(2, retryCount), 60000)
 
       logError(
-        `Failed to reach Hatch Baby server at ${options.url}. ${e.message}. Trying again in ${backoffTime / 1000} seconds... (Attempt ${retryCount + 1})`,
+        `Failed to reach Hatch Baby server at ${options.url}. ${e.message}. Trying again in ${backoffTime / 1000} seconds... (Attempt ${retryCount + 1}/${MAX_NETWORK_RETRIES + 1})`,
       )
       await delay(backoffTime)
       return requestWithRetry(options, retryCount + 1)
@@ -113,11 +117,22 @@ export class RestClient {
     }
   }
 
+  private refreshInFlight: Promise<LoginResponse> | null = null
+
   private refreshAuth() {
-    this.loginPromise = this.logIn()
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = this.logIn().finally(() => {
+        this.refreshInFlight = null
+      })
+      this.loginPromise = this.refreshInFlight
+    }
+    return this.refreshInFlight
   }
 
-  async request<T = void>(options: RequestInit & { url: string }): Promise<T> {
+  async request<T = void>(
+    options: RequestInit & { url: string },
+    authRetried = false,
+  ): Promise<T> {
     logDebug(
       `[RestClient] API request: ${options.method || 'GET'} ${options.url}`,
     )
@@ -142,10 +157,10 @@ export class RestClient {
         `[RestClient] API request FAILED: ${url} - status ${response.status || 'unknown'}`,
       )
 
-      if (response.status === 401) {
+      if (response.status === 401 && !authRetried) {
         logError('[RestClient] 401 Unauthorized - refreshing auth')
         this.refreshAuth()
-        return this.request(options)
+        return this.request(options, true)
       }
 
       if (response.status === 404 && url.startsWith(apiBaseUrl)) {

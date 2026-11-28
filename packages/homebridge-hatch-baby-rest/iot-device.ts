@@ -1,8 +1,8 @@
 import { RestPlusState, IotDeviceInfo } from '../shared/hatch-sleep-types.ts'
 import { thingShadow as AwsIotDevice } from 'aws-iot-device-sdk'
-import { BehaviorSubject, firstValueFrom, skip, Subject } from 'rxjs'
-import { filter } from 'rxjs/operators'
-import { delay, logDebug, logError, logInfo } from '../shared/util.ts'
+import { BehaviorSubject, firstValueFrom, of, skip, Subject } from 'rxjs'
+import { catchError, filter, timeout } from 'rxjs/operators'
+import { logDebug, logError, logInfo } from '../shared/util.ts'
 import { DeepPartial } from 'ts-essentials'
 
 export function assignState<T = RestPlusState>(
@@ -107,24 +107,23 @@ export class IotDevice<T> {
         clientToken,
         status: { state: { desired: T; reported: T } },
       ) => {
-        logInfo(
-          `[IotDevice] Received shadow status for topic: ${topic}, token: ${clientToken}`,
-        )
-
         if (topic !== thingName) {
-          logDebug(`[IotDevice] Ignoring status for different thing: ${topic}`)
           return
         }
+
+        logDebug(
+          `[IotDevice] Received shadow status for topic: ${topic}, token: ${clientToken}`,
+        )
 
         this.onStatusToken.next(clientToken)
 
         if (clientToken === getClientToken) {
           const { state } = status
           logInfo(`[IotDevice] Initial shadow state received for ${this.name}`)
-          logInfo(
+          logDebug(
             `[IotDevice] Reported state: ${JSON.stringify(state.reported || 'null')}`,
           )
-          logInfo(
+          logDebug(
             `[IotDevice] Desired state: ${JSON.stringify(state.desired || 'null')}`,
           )
           this.onCurrentState.next(assignState(state.reported, state.desired))
@@ -137,18 +136,20 @@ export class IotDevice<T> {
     )
 
     mqttClient.on('foreignStateChange', (topic, message, s) => {
-      logInfo(`[IotDevice] foreignStateChange received for topic: ${topic}`)
-      logDebug(`[IotDevice] foreignStateChange data: ${JSON.stringify(s)}`)
+      if (topic !== thingName) {
+        return
+      }
 
       const currentState = this.onCurrentState.getValue()
 
-      if (!currentState || topic !== thingName) {
+      if (!currentState) {
         logDebug(
-          `[IotDevice] Ignoring foreignStateChange - currentState: ${!!currentState}, topic match: ${topic === thingName}`,
+          `[IotDevice] Ignoring foreignStateChange - no initial state yet for ${this.name}`,
         )
         return
       }
 
+      logDebug(`[IotDevice] foreignStateChange data: ${JSON.stringify(s)}`)
       logInfo(`[IotDevice] Applying foreign state change for ${this.name}`)
       this.onCurrentState.next(
         assignState(
@@ -160,15 +161,20 @@ export class IotDevice<T> {
     ;(mqttClient as any).on(
       'delta',
       (thingNameDelta: string, stateObject: any, clientToken: string) => {
-        logInfo(
-          `[IotDevice] Delta received for ${thingNameDelta}, token: ${clientToken}`,
+        if (thingNameDelta !== thingName) {
+          return
+        }
+        logDebug(
+          `[IotDevice] Delta received for ${thingNameDelta}, token: ${clientToken}: ${JSON.stringify(stateObject)}`,
         )
-        logDebug(`[IotDevice] Delta state: ${JSON.stringify(stateObject)}`)
       },
     )
     ;(mqttClient as any).on(
       'timeout',
       (thingNameTimeout: string, clientToken: string) => {
+        if (thingNameTimeout !== thingName) {
+          return
+        }
         logError(
           `[IotDevice] TIMEOUT for ${thingNameTimeout}, token: ${clientToken}`,
         )
@@ -176,11 +182,26 @@ export class IotDevice<T> {
     )
 
     // Attach connect handler synchronously to avoid missing the event.
-    // Previously this was deferred behind previousUpdatePromise, causing a
-    // race where 'connect' fired before the listener was registered.
+    // Bounded by a 30s timeout and resolved if a newer client replaces this one
+    // so a dead/replaced client can never permanently wedge previousUpdatePromise.
     const connectPromise = new Promise<void>((resolve) => {
+      let settled = false
       let registered = false
-      mqttClient.on('connect', () => {
+      const settle = (value?: Promise<any>) => {
+        if (settled) return
+        settled = true
+        clearTimeout(connectTimeout)
+        resolve(value as any)
+      }
+      const connectTimeout = setTimeout(() => {
+        logError(
+          `[IotDevice] MQTT connect/initial shadow fetch timed out after 30s for ${this.name}`,
+        )
+        settle()
+      }, 30000)
+      connectTimeout.unref?.()
+
+      const onConnect = () => {
         logInfo(`[IotDevice] MQTT CONNECTED for ${this.name}`)
 
         if (registered) {
@@ -204,17 +225,44 @@ export class IotDevice<T> {
 
         mqttClient.register(thingName, {}, () => {
           logInfo(`[IotDevice] MQTT registered for thing: ${thingName}`)
-          getClientToken = mqttClient.get(thingName)!
+          const token = mqttClient.get(thingName)
+          if (!token) {
+            logError(
+              `[IotDevice] Initial shadow get returned no token for ${this.name}`,
+            )
+            settle()
+            return
+          }
+          getClientToken = token
           logDebug(`[IotDevice] Got client token: ${getClientToken}`)
-          resolve(
+          settle(
             firstValueFrom(
               this.onStatusToken.pipe(
-                filter((token) => token === getClientToken),
+                filter((t) => t === getClientToken),
+                timeout({ first: 30000 }),
+                catchError(() => {
+                  logError(
+                    `[IotDevice] Initial shadow status timed out after 30s for ${this.name}`,
+                  )
+                  return of(undefined)
+                }),
               ),
-            ) as Promise<any>,
+            ),
           )
         })
+      }
+
+      mqttClient.on('connect', onConnect)
+      mqttClient.once('close', () => {
+        if (!registered && this.mqttClient !== mqttClient) {
+          settle()
+        }
       })
+
+      // Handle startup race where MQTT already connected before listener attached
+      if ((mqttClient as any).connected || (mqttClient as any).device?.connected) {
+        onConnect()
+      }
     })
 
     this.previousUpdatePromise = this.previousUpdatePromise
@@ -267,12 +315,15 @@ export class IotDevice<T> {
 
         logInfo(`[IotDevice] MQTT update sent, token: ${updateToken}`)
 
-        const requestComplete = firstValueFrom(
-          this.onStatusToken.pipe(filter((token) => token === updateToken)),
-        )
-
-        // wait a max of 30 seconds to finish request
-        return Promise.race([requestComplete, delay(30000)]).then((result) => {
+        // Wait up to 30s; RxJS timeout cleanly unsubscribes onStatusToken and
+        // cancels the timer on success (no leaked timers or subscribers).
+        return firstValueFrom(
+          this.onStatusToken.pipe(
+            filter((token) => token === updateToken),
+            timeout({ first: 30000 }),
+            catchError(() => of(undefined)),
+          ),
+        ).then((result) => {
           if (result === undefined) {
             logError(
               `[IotDevice] MQTT update TIMED OUT after 30s for ${this.name}`,
