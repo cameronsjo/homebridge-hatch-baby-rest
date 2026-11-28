@@ -185,72 +185,76 @@ export class IotDevice<T> {
     // Bounded by a 30s timeout and resolved if a newer client replaces this one
     // so a dead/replaced client can never permanently wedge previousUpdatePromise.
     const connectPromise = new Promise<void>((resolve) => {
-      let settled = false
-      let registered = false
+      let settled = false,
+        registered = false,
+        connectTimeout: ReturnType<typeof setTimeout> | undefined
       const settle = (value?: Promise<any>) => {
-        if (settled) return
-        settled = true
-        clearTimeout(connectTimeout)
-        resolve(value as any)
-      }
-      const connectTimeout = setTimeout(() => {
+          if (settled) return
+          settled = true
+          if (connectTimeout) {
+            clearTimeout(connectTimeout)
+            connectTimeout = undefined
+          }
+          resolve(value as any)
+        },
+        onConnect = () => {
+          logInfo(`[IotDevice] MQTT CONNECTED for ${this.name}`)
+
+          if (registered) {
+            // SDK-internal reconnect on the same client: the thing is already
+            // registered (re-registering errors), but the shadow may have
+            // changed while we were disconnected - fetch it fresh
+            const refetchToken = mqttClient.get(thingName)
+            if (refetchToken) {
+              getClientToken = refetchToken
+              logInfo(
+                `[IotDevice] Re-fetching shadow after reconnect for ${this.name} (token: ${refetchToken})`,
+              )
+            } else {
+              logError(
+                `[IotDevice] Shadow re-fetch after reconnect returned no token for ${this.name} (operation in progress?)`,
+              )
+            }
+            return
+          }
+          registered = true
+
+          mqttClient.register(thingName, {}, () => {
+            logInfo(`[IotDevice] MQTT registered for thing: ${thingName}`)
+            const token = mqttClient.get(thingName)
+            if (!token) {
+              logError(
+                `[IotDevice] Initial shadow get returned no token for ${this.name}`,
+              )
+              settle()
+              return
+            }
+            getClientToken = token
+            logDebug(`[IotDevice] Got client token: ${getClientToken}`)
+            settle(
+              firstValueFrom(
+                this.onStatusToken.pipe(
+                  filter((t) => t === getClientToken),
+                  timeout({ first: 30000 }),
+                  catchError(() => {
+                    logError(
+                      `[IotDevice] Initial shadow status timed out after 30s for ${this.name}`,
+                    )
+                    return of(undefined)
+                  }),
+                ),
+              ),
+            )
+          })
+        }
+
+      connectTimeout = setTimeout(() => {
         logError(
           `[IotDevice] MQTT connect/initial shadow fetch timed out after 30s for ${this.name}`,
         )
         settle()
       }, 30000)
       connectTimeout.unref?.()
-
-      const onConnect = () => {
-        logInfo(`[IotDevice] MQTT CONNECTED for ${this.name}`)
-
-        if (registered) {
-          // SDK-internal reconnect on the same client: the thing is already
-          // registered (re-registering errors), but the shadow may have
-          // changed while we were disconnected - fetch it fresh
-          const refetchToken = mqttClient.get(thingName)
-          if (refetchToken) {
-            getClientToken = refetchToken
-            logInfo(
-              `[IotDevice] Re-fetching shadow after reconnect for ${this.name} (token: ${refetchToken})`,
-            )
-          } else {
-            logError(
-              `[IotDevice] Shadow re-fetch after reconnect returned no token for ${this.name} (operation in progress?)`,
-            )
-          }
-          return
-        }
-        registered = true
-
-        mqttClient.register(thingName, {}, () => {
-          logInfo(`[IotDevice] MQTT registered for thing: ${thingName}`)
-          const token = mqttClient.get(thingName)
-          if (!token) {
-            logError(
-              `[IotDevice] Initial shadow get returned no token for ${this.name}`,
-            )
-            settle()
-            return
-          }
-          getClientToken = token
-          logDebug(`[IotDevice] Got client token: ${getClientToken}`)
-          settle(
-            firstValueFrom(
-              this.onStatusToken.pipe(
-                filter((t) => t === getClientToken),
-                timeout({ first: 30000 }),
-                catchError(() => {
-                  logError(
-                    `[IotDevice] Initial shadow status timed out after 30s for ${this.name}`,
-                  )
-                  return of(undefined)
-                }),
-              ),
-            ),
-          )
-        })
-      }
 
       mqttClient.on('connect', onConnect)
       mqttClient.once('close', () => {
@@ -260,7 +264,10 @@ export class IotDevice<T> {
       })
 
       // Handle startup race where MQTT already connected before listener attached
-      if ((mqttClient as any).connected || (mqttClient as any).device?.connected) {
+      if (
+        (mqttClient as any).connected ||
+        (mqttClient as any).device?.connected
+      ) {
         onConnect()
       }
     })
