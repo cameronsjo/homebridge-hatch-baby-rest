@@ -169,6 +169,7 @@ export class HatchBabyApi {
             // eslint-disable-next-line no-use-before-define
             recreateIotClient()
           }, iotClientDeadConnectionTimeout)
+          deadConnectionTimer.unref?.()
         }
 
         mqttClient.on('close', () => armDeadConnectionTimer('close'))
@@ -183,8 +184,10 @@ export class HatchBabyApi {
           }
 
           if (isCurrent()) {
+            // Back off before recreating so persistent WSS handshake failures
+            // don't spin a tight Cognito + WSS reconnect storm.
             // eslint-disable-next-line no-use-before-define
-            recreateIotClient()
+            scheduleRecreate()
           }
         })
       },
@@ -204,7 +207,7 @@ export class HatchBabyApi {
           const previousMqttClient = onIotClient?.getValue()
           if (previousMqttClient) {
             try {
-              previousMqttClient.end()
+              previousMqttClient.end(true)
             } catch (e: unknown) {
               logError('Failed to end previous MQTT Client')
               logError(e)
@@ -219,6 +222,21 @@ export class HatchBabyApi {
           throw e
         }
       },
+      scheduleRecreate = () => {
+        if (recreateInProgress || retryTimer) {
+          return
+        }
+        logError(
+          `Retrying MQTT client creation in ${Math.round(retryDelay / 1000)}s`,
+        )
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined
+          // eslint-disable-next-line no-use-before-define
+          recreateIotClient()
+        }, retryDelay)
+        retryTimer.unref?.()
+        retryDelay = Math.min(retryDelay * 2, iotClientMaxRetryDelay)
+      },
       recreateIotClient = async () => {
         if (recreateInProgress) {
           return
@@ -232,22 +250,17 @@ export class HatchBabyApi {
 
         try {
           const client = await createNewIotClient()
-          retryDelay = iotClientInitialRetryDelay
+          // Do NOT reset retryDelay here — wait until 'connect' confirms the
+          // WSS handshake succeeded so error-triggered recreations back off.
           onIotClient?.next(client)
         } catch (_) {
           // already logged; retry with backoff, forever - an extended outage
           // must not permanently kill the client
-          logError(
-            `Retrying MQTT client creation in ${Math.round(retryDelay / 1000)}s`,
-          )
-          retryTimer = setTimeout(() => {
-            retryTimer = undefined
-            recreateIotClient()
-          }, retryDelay)
-          retryDelay = Math.min(retryDelay * 2, iotClientMaxRetryDelay)
-        } finally {
           recreateInProgress = false
+          scheduleRecreate()
+          return
         }
+        recreateInProgress = false
       }
 
     onIotClient = new BehaviorSubject<AwsIotDevice>(await createNewIotClient())
@@ -255,9 +268,10 @@ export class HatchBabyApi {
     // Proactive credential rotation. A plain interval (not debounceTime on
     // the subject) so one failed refresh cannot permanently end the cycle,
     // and recreateIotClient retries failures with backoff on its own.
-    setInterval(() => {
+    const refreshInterval = setInterval(() => {
       recreateIotClient()
     }, iotClientRefreshPeriod)
+    refreshInterval.unref?.()
 
     return onIotClient
   }
