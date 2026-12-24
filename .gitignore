@@ -8,3 +8,5 @@ yarn.lock
 .turbo
 json-data
 *.tgz
+.claude/settings.local.json
+.claude/worktrees/
